@@ -15,6 +15,7 @@
 #include <MaterialXGenMdl/MdlSyntax.h>
 
 #include <MaterialXGenShader/DefaultColorManagementSystem.h>
+#include <MaterialXGenShader/Exception.h>
 #include <MaterialXGenShader/GenContext.h>
 #include <MaterialXGenShader/Util.h>
 
@@ -185,8 +186,58 @@ TEST_CASE("GenShader: MDL Syntax", "[genmdl]")
     mx::ValuePtr intArrayValue = mx::Value::createValue<std::vector<int>>(intArray);
     value = syntax->getValue(mx::Type::INTEGERARRAY, *intArrayValue);
     REQUIRE(value == "int[](1, 2, 3, 4, 5, 6, 7)");
+
+    for (const char* invalidName : { "", "1shader", "_shader", "shader name", "material" })
+    {
+        std::string validName = invalidName;
+        syntax->makeValidName(validName);
+        REQUIRE(!validName.empty());
+        REQUIRE((validName[0] >= 'a' && validName[0] <= 'z'));
+        REQUIRE(validName != invalidName);
+    }
+
+    mx::GenContext context(mx::MdlShaderGenerator::create());
+    REQUIRE_THROWS_AS(context.getShaderGenerator().generate("1shader", nullptr, context),
+                      mx::ExceptionShaderGenError);
 }
 
+TEST_CASE("GenShader: TypeDef Shadowing Rejection", "[genmdl]")
+{
+    mx::DocumentPtr doc = mx::createDocument();
+    mx::readFromXmlString(doc, R"(<materialx version="1.39">
+      <typedef name="float"><member name="x" type="float"/></typedef>
+    </materialx>)");
+    REQUIRE(doc->validate());
+
+    mx::ShaderGeneratorPtr generator = mx::MdlShaderGenerator::create();
+    REQUIRE_THROWS_AS(generator->registerTypeDefs(doc), mx::ExceptionShaderGenError);
+
+    // "booleanarray" has a built-in value creator but is not registered in the
+    // type system, so a name-only collision check would miss it.
+    mx::DocumentPtr arrayDoc = mx::createDocument();
+    mx::readFromXmlString(arrayDoc, R"(<materialx version="1.39">
+      <typedef name="booleanarray"><member name="x" type="boolean"/></typedef>
+    </materialx>)");
+    REQUIRE(arrayDoc->validate());
+    REQUIRE_THROWS_AS(generator->registerTypeDefs(arrayDoc), mx::ExceptionShaderGenError);
+
+    // A struct TypeDef with a unique name must still be accepted.
+    mx::DocumentPtr structDoc = mx::createDocument();
+    mx::readFromXmlString(structDoc, R"(<materialx version="1.39">
+      <typedef name="unique_struct_name"><member name="x" type="float"/></typedef>
+    </materialx>)");
+    REQUIRE(structDoc->validate());
+    REQUIRE_NOTHROW(generator->registerTypeDefs(structDoc));
+    REQUIRE(generator->getTypeSystem()->getType("unique_struct_name").isStruct());
+
+    // The syntax sinks must throw on a non-aggregate value rather than
+    // static_cast'ing it to AggregateValue (heap OOB read / fake std::vector).
+    mx::TypeSystemPtr ts = mx::TypeSystem::create();
+    mx::SyntaxPtr syntax = mx::MdlSyntax::create(ts);
+    mx::StructTypeSyntaxPtr structSyntax = syntax->createStructSyntax("unique_struct_name", "", "", "", "");
+    mx::ValuePtr floatValue = mx::Value::createValue<float>(1.5f);
+    REQUIRE_THROWS_AS(structSyntax->getValue(*floatValue, false), mx::ExceptionTypeError);
+}
 
 TEST_CASE("GenShader: MDL Implementation Check", "[genmdl]")
 {
